@@ -2,3 +2,4 @@ bin/
 *.exe
 *.log
 .idea/
+go_build_sipalg_detector_.exe

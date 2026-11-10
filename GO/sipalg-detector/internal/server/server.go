@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -18,10 +19,12 @@ import (
 const MaxDatagram = 2048
 
 type Config struct {
-	Advertise string  // IP opcional anunciado em Contact/SDP
-	Rate      float64 // pacotes/s por IP de origem (default 20)
-	Burst     float64 // rajada máxima (default 40)
-	Logf      func(format string, args ...any)
+	Advertise   string  // IP opcional anunciado em Contact/SDP
+	Rate        float64 // pacotes/s por IP de origem (default 20)
+	Burst       float64 // rajada máxima por IP (default 40)
+	GlobalRate  float64 // pacotes/s agregado, todas as origens (default 200)
+	GlobalBurst float64 // rajada máxima agregada (default 400)
+	Logf        func(format string, args ...any)
 }
 
 type bucket struct {
@@ -35,6 +38,7 @@ type Handler struct {
 	mu        sync.Mutex
 	buckets   map[string]*bucket
 	lastSweep time.Time
+	global    *bucket
 }
 
 func NewHandler(cfg Config) *Handler {
@@ -44,13 +48,42 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.Burst <= 0 {
 		cfg.Burst = 40
 	}
+	if cfg.GlobalRate <= 0 {
+		cfg.GlobalRate = 200
+	}
+	if cfg.GlobalBurst <= 0 {
+		cfg.GlobalBurst = 400
+	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &Handler{cfg: cfg, buckets: map[string]*bucket{}}
+	// last fica no zero-value (não usa time.Now()): o bucket global só é
+	// tocado dentro de allow(), que sempre recebe o "now" do chamador — usar
+	// o relógio de parede aqui criaria inconsistência com testes/chamadas
+	// que usam um "now" diferente do relógio real.
+	return &Handler{
+		cfg:     cfg,
+		buckets: map[string]*bucket{},
+		global:  &bucket{tokens: cfg.GlobalBurst},
+	}
 }
 
-// allow é um token bucket por IP. Remove entradas ociosas para não vazar memória.
+// refill repõe tokens no bucket conforme o tempo decorrido e consome um.
+// Devolve false (sem consumir) se não houver tokens suficientes.
+func refill(b *bucket, rate, burst float64, now time.Time) bool {
+	b.tokens = min(burst, b.tokens+now.Sub(b.last).Seconds()*rate)
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// allow combina duas camadas de token bucket: uma agregada (todas as origens,
+// segunda defesa contra spoofing de IP distribuído) e uma por IP de origem.
+// Nega se qualquer uma das duas estiver sem tokens. Remove entradas por-IP
+// ociosas para não vazar memória; o bucket global nunca é removido.
 func (h *Handler) allow(ip string, now time.Time) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -62,22 +95,20 @@ func (h *Handler) allow(ip string, now time.Time) bool {
 		}
 		h.lastSweep = now
 	}
+	if !refill(h.global, h.cfg.GlobalRate, h.cfg.GlobalBurst, now) {
+		return false
+	}
 	b, ok := h.buckets[ip]
 	if !ok {
 		b = &bucket{tokens: h.cfg.Burst, last: now}
 		h.buckets[ip] = b
 	}
-	b.tokens = min(h.cfg.Burst, b.tokens+now.Sub(b.last).Seconds()*h.cfg.Rate)
-	b.last = now
-	if b.tokens < 1 {
-		return false
-	}
-	b.tokens--
-	return true
+	return refill(b, h.cfg.Rate, h.cfg.Burst, now)
 }
 
 // Respond valida o datagrama e monta o 200 OK. Devolve nil se deve ser ignorado.
-func (h *Handler) Respond(raw []byte, src *net.UDPAddr, localPort int, now time.Time) []byte {
+// src é genérico (net.Addr) para servir UDP e TCP com a mesma lógica.
+func (h *Handler) Respond(raw []byte, src net.Addr, localPort int, now time.Time) []byte {
 	if len(raw) > MaxDatagram {
 		return nil
 	}
@@ -89,8 +120,9 @@ func (h *Handler) Respond(raw []byte, src *net.UDPAddr, localPort int, now time.
 		req.CallID() == "" || len(req.GetAll("via")) == 0 {
 		return nil
 	}
-	if !h.allow(src.IP.String(), now) {
-		h.cfg.Logf("rate limit: %s", src.IP)
+	srcIP, _ := sipmsg.SplitHostPort(src.String())
+	if !h.allow(srcIP, now) {
+		h.cfg.Logf("rate limit: %s", srcIP)
 		return nil
 	}
 
@@ -146,7 +178,58 @@ func Serve(ctx context.Context, conn *net.UDPConn, h *Handler) error {
 			continue
 		}
 		if resp := h.Respond(buf[:n], src, localPort, time.Now()); resp != nil {
-			conn.WriteToUDP(resp, src)
+			if _, err := conn.WriteToUDP(resp, src); err != nil {
+				h.cfg.Logf("erro ao responder a %s: %v", src, err)
+			}
+		}
+	}
+}
+
+const tcpIdleTimeout = 10 * time.Second
+
+// ServeTCP atende uma porta TCP até ctx ser cancelado. TCP não tem fronteira
+// de datagrama como UDP: cada conexão pode trazer uma ou mais mensagens SIP
+// sequenciais, delimitadas por Content-Length (sipmsg.ReadStreamMessage).
+func ServeTCP(ctx context.Context, ln *net.TCPListener, h *Handler) error {
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			ln.Close()
+		case <-stop:
+		}
+	}()
+
+	localPort := ln.Addr().(*net.TCPAddr).Port
+	for {
+		conn, err := ln.AcceptTCP()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+		go serveTCPConn(conn, h, localPort)
+	}
+}
+
+func serveTCPConn(conn *net.TCPConn, h *Handler, localPort int) {
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	for {
+		conn.SetReadDeadline(time.Now().Add(tcpIdleTimeout))
+		raw, err := sipmsg.ReadStreamMessage(r, MaxDatagram)
+		if err != nil {
+			return // EOF, timeout ou mensagem malformada/grande demais: fecha a conexão
+		}
+		resp := h.Respond(raw, conn.RemoteAddr(), localPort, time.Now())
+		if resp == nil {
+			continue
+		}
+		conn.SetWriteDeadline(time.Now().Add(tcpIdleTimeout))
+		if _, err := conn.Write(resp); err != nil {
+			return
 		}
 	}
 }

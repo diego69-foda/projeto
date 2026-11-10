@@ -38,9 +38,17 @@ const (
 )
 
 // Strong indica reescrita de endereço/porta: a assinatura típica de um SIP ALG.
+//
+// ViaParamAdded (received=/rport=) fica de fora de propósito: preencher esses
+// parâmetros é comportamento padrão de RFC 3581 de qualquer servidor SIP
+// compatível quando detecta NAT na origem — acontece em qualquer cliente
+// atrás de NAT, com ou sem ALG no caminho. Não é sinal de ALG, é sinal de NAT
+// (ver DetectNAT). Tratar como forte gera falso positivo garantido em redes
+// NATeadas sem ALG, especialmente no fallback sem X-Rx-B64 (probe.go), onde
+// a resposta é comparada direto com o enviado.
 func (k Kind) Strong() bool {
 	switch k {
-	case ViaSentByChanged, ViaParamAdded, ContactChanged,
+	case ViaSentByChanged, ContactChanged,
 		SDPConnAddrChanged, SDPOriginAddrChanged, SDPMediaPortChanged:
 		return true
 	}
@@ -284,7 +292,12 @@ func diffBody(dir Direction, a, b string) []Finding {
 
 // CheckInbound valida a resposta do servidor contra o que ele disse ter recebido (rx).
 // O servidor copia Via/From/To/Call-ID/CSeq sem alterar; qualquer diferença veio do caminho.
-func CheckInbound(resp, rx *sipmsg.Message) []Finding {
+// expectedHost (pode ser "") é o IP real do servidor: serve de referência
+// conhecida para pegar o caso em que Contact e SDP são reescritos juntos,
+// de forma consistente, para o mesmo endereço errado — a checagem de
+// coerência interna (abaixo) não enxerga esse caso porque os dois concordam
+// entre si, só não com a realidade.
+func CheckInbound(resp, rx *sipmsg.Message, expectedHost string) []Finding {
 	var out []Finding
 	rv, pv := rx.GetAll("via"), resp.GetAll("via")
 	for i := 0; i < max(len(rv), len(pv)); i++ {
@@ -308,16 +321,34 @@ func CheckInbound(resp, rx *sipmsg.Message) []Finding {
 	if cl := resp.Get("content-length"); cl != strconv.Itoa(len(resp.Body)) {
 		out = append(out, newFinding(Inbound, BodyLengthChanged, "Content-Length", "Content-Length não bate com o corpo da resposta", strconv.Itoa(len(resp.Body)), cl))
 	}
+	// Contact anunciado na resposta: se o host não bate com o endereço real
+	// do servidor, algo no caminho reescreveu — vale mesmo sem SDP (ex.: REGISTER).
+	if expectedHost != "" {
+		if c := resp.Get("contact"); c != "" {
+			if host, _ := sipmsg.SplitHostPort(sipmsg.URIHostPort(c)); host != "" && host != expectedHost {
+				out = append(out, newFinding(Inbound, ContactChanged, "Contact", "endereço do Contact não é o do servidor real", expectedHost, host))
+			}
+		}
+	}
 	// Coerência interna Contact x SDP (o cliente não conhece o IP anunciado pelo servidor).
 	if sdp, ok := sipmsg.ParseSDP(resp.Body); ok {
 		if sdp.OriginAddr != sdp.ConnAddr {
 			out = append(out, newFinding(Inbound, SDPOriginAddrChanged, "SDP o=", "o= diverge de c= na resposta", sdp.ConnAddr, sdp.OriginAddr))
 		}
+		contactDiverges := false
 		if c := resp.Get("contact"); c != "" {
 			host, _ := sipmsg.SplitHostPort(sipmsg.URIHostPort(c))
 			if host != sdp.ConnAddr {
+				contactDiverges = true
 				out = append(out, newFinding(Inbound, SDPConnAddrChanged, "SDP c=", "c= diverge do Contact na resposta", host, sdp.ConnAddr))
 			}
+		}
+		// Contact e SDP podem ter sido reescritos juntos, para o mesmo
+		// endereço errado: coerentes entre si, mas nenhum dos dois é o
+		// servidor real. A checagem acima não pega esse caso; compara com
+		// o valor conhecido só quando a coerência interna não já explicou a diferença.
+		if !contactDiverges && expectedHost != "" && sdp.ConnAddr != "" && sdp.ConnAddr != expectedHost {
+			out = append(out, newFinding(Inbound, SDPConnAddrChanged, "SDP c=", "c= não é o endereço real do servidor (reescrito no caminho)", expectedHost, sdp.ConnAddr))
 		}
 	}
 	return out

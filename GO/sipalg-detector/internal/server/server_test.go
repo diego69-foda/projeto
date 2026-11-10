@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bufio"
+	"context"
 	"encoding/base64"
 	"net"
 	"strings"
@@ -145,5 +147,103 @@ func TestRateLimitSweepsIdleEntries(t *testing.T) {
 	defer h.mu.Unlock()
 	if len(h.buckets) != 1 {
 		t.Errorf("buckets = %d, esperava 1 após a limpeza", len(h.buckets))
+	}
+}
+
+func TestRateLimitGlobal(t *testing.T) {
+	h := NewHandler(Config{GlobalRate: 1, GlobalBurst: 3})
+	src1 := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 40000}
+	src2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 1}
+	src3 := &net.UDPAddr{IP: net.IPv4(172, 16, 0, 1), Port: 5000}
+	raw := params.BuildRegister().Bytes()
+	// Deve permitir 3 pacotes no total, independentemente do IP
+	for i := range 3 {
+		if h.Respond(raw, src1, 5060, now) == nil {
+			t.Fatalf("pacote %d global deveria passar", i)
+		}
+	}
+	// 4º pacote deveria ser rejeitado pelo limite global (mesmo que seja IP diferente)
+	if h.Respond(raw, src2, 5060, now) != nil {
+		t.Error("4º pacote global deveria ser descartado (limite estourado)")
+	}
+	if h.Respond(raw, src3, 5060, now) != nil {
+		t.Error("5º pacote global deveria ser descartado (limite estourado)")
+	}
+	// Após aguardar, tokens devem ser recarregados
+	if h.Respond(raw, src1, 5060, now.Add(2*time.Second)) == nil {
+		t.Error("após recarregar tokens globais deveria passar")
+	}
+}
+
+// ---------------------------------------------------------------- TCP
+
+func startTCPServer(t *testing.T, h *Handler) *net.TCPAddr {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ServeTCP(ctx, ln, h); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return ln.Addr().(*net.TCPAddr)
+}
+
+func TestServeTCPAnswersOverSameConnection(t *testing.T) {
+	h := NewHandler(Config{})
+	addr := startTCPServer(t, h)
+	conn, err := net.DialTCP("tcp4", nil, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+
+	// Duas mensagens na MESMA conexão: confirma que a conexão é persistente,
+	// não "uma troca e fecha".
+	for _, raw := range [][]byte{params.BuildRegister().Bytes(), params.BuildInvite().Bytes()} {
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		out, err := sipmsg.ReadStreamMessage(r, 65535)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := sipmsg.Parse(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resp.IsResponse() || resp.StartLine != "SIP/2.0 200 OK" {
+			t.Errorf("start-line = %q", resp.StartLine)
+		}
+		dec, err := base64.StdEncoding.DecodeString(resp.Get("X-Rx-B64"))
+		if err != nil || string(dec) != string(raw) {
+			t.Errorf("X-Rx-B64 não reproduz o que foi escrito (err=%v)", err)
+		}
+		if !strings.HasPrefix(resp.Get("X-Seen-From"), "127.0.0.1:") {
+			t.Errorf("X-Seen-From = %q", resp.Get("X-Seen-From"))
+		}
+	}
+}
+
+func TestServeTCPClosesOnMalformedStream(t *testing.T) {
+	h := NewHandler(Config{})
+	addr := startTCPServer(t, h)
+	conn, err := net.DialTCP("tcp4", nil, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Nunca manda o fim dos cabeçalhos: o servidor tem que desistir da
+	// conexão (timeout/EOF), não travar o accept loop nem vazar goroutine.
+	conn.Write([]byte("REGISTER sip:a SIP/2.0\r\nVia: x\r\n"))
+	conn.CloseWrite()
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	if n, err := conn.Read(buf); err == nil && n > 0 {
+		t.Errorf("não esperava resposta a stream malformado, recebeu %q", buf[:n])
 	}
 }

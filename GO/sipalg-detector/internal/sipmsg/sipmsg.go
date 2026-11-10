@@ -2,10 +2,13 @@
 package sipmsg
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -156,6 +159,47 @@ func truncate(s string, n int) string {
 	return s
 }
 
+// ReadStreamMessage lê uma mensagem SIP completa de um stream orientado a
+// conexão (TCP): cabeçalhos até CRLFCRLF, depois exatamente Content-Length
+// bytes de corpo (TCP não tem fronteira de datagrama como UDP, então não dá
+// pra só ler "um pacote"). maxLen limita o tamanho total contra peer
+// malicioso ou quebrado que nunca manda o fim dos cabeçalhos.
+func ReadStreamMessage(r *bufio.Reader, maxLen int) ([]byte, error) {
+	var head bytes.Buffer
+	for {
+		line, err := r.ReadBytes('\n')
+		head.Write(line)
+		if head.Len() > maxLen {
+			return nil, fmt.Errorf("cabeçalhos excedem %d bytes", maxLen)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if bytes.HasSuffix(head.Bytes(), []byte("\r\n\r\n")) {
+			break
+		}
+	}
+	clen := 0
+	for _, ln := range strings.Split(head.String(), "\r\n") {
+		name, val, ok := strings.Cut(ln, ":")
+		if ok && Canon(name) == "content-length" {
+			clen, _ = strconv.Atoi(strings.TrimSpace(val))
+		}
+	}
+	if clen < 0 || head.Len()+clen > maxLen {
+		return nil, fmt.Errorf("corpo (%d bytes) excede o limite de %d", clen, maxLen)
+	}
+	out := append([]byte(nil), head.Bytes()...)
+	if clen > 0 {
+		body := make([]byte, clen)
+		if _, err := io.ReadFull(r, body); err != nil {
+			return nil, err
+		}
+		out = append(out, body...)
+	}
+	return out, nil
+}
+
 // RandHex devolve n bytes aleatórios (crypto/rand) em hexadecimal.
 func RandHex(n int) string {
 	b := make([]byte, n)
@@ -171,6 +215,15 @@ type Params struct {
 	LocalPort int    // porta local real do socket
 	Domain    string // host do servidor, usado nas URIs
 	Version   string // versão do detector (User-Agent)
+	Transport string // "UDP" ou "TCP"; vazio = "UDP" (compatibilidade)
+}
+
+// transport devolve o transporte em maiúsculas, com "UDP" como padrão.
+func (p Params) transport() string {
+	if p.Transport == "" {
+		return "UDP"
+	}
+	return strings.ToUpper(p.Transport)
 }
 
 // RTPPort é a porta de mídia anunciada no SDP (porta local + 2, sempre válida).
@@ -183,7 +236,11 @@ func (p Params) RTPPort() int {
 
 func (p Params) common(method, ruri string) *Message {
 	m := &Message{StartLine: fmt.Sprintf("%s %s %s", method, ruri, SIPVersion)}
-	m.Add("Via", fmt.Sprintf("SIP/2.0/UDP %s:%d;branch=z9hG4bK%s;rport", p.LocalIP, p.LocalPort, RandHex(6)))
+	via := fmt.Sprintf("SIP/2.0/%s %s:%d;branch=z9hG4bK%s", p.transport(), p.LocalIP, p.LocalPort, RandHex(6))
+	if p.transport() == "UDP" {
+		via += ";rport" // rport (RFC 3581) só faz sentido em UDP
+	}
+	m.Add("Via", via)
 	m.Add("Max-Forwards", "70")
 	m.Add("From", fmt.Sprintf("<sip:algtest@%s>;tag=%s", p.Domain, RandHex(4)))
 	return m

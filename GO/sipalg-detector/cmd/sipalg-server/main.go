@@ -33,6 +33,7 @@ func main() {
 	}
 
 	var conns []*net.UDPConn
+	var tcpLns []*net.TCPListener
 	for _, s := range strings.Split(*ports, ",") {
 		p, err := strconv.Atoi(strings.TrimSpace(s))
 		if err != nil || p < 1 || p > 65535 {
@@ -40,9 +41,14 @@ func main() {
 		}
 		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: p})
 		if err != nil {
-			fatal("não foi possível escutar em %s:%d: %v", ip, p, err)
+			fatal("não foi possível escutar (UDP) em %s:%d: %v", ip, p, err)
 		}
 		conns = append(conns, c)
+		ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip, Port: p})
+		if err != nil {
+			fatal("não foi possível escutar (TCP) em %s:%d: %v", ip, p, err)
+		}
+		tcpLns = append(tcpLns, ln)
 	}
 
 	cfg := server.Config{Advertise: *advertise}
@@ -56,11 +62,19 @@ func main() {
 
 	var wg sync.WaitGroup
 	for _, c := range conns {
-		fmt.Printf("escutando em %s\n", c.LocalAddr())
+		fmt.Printf("escutando (UDP) em %s\n", c.LocalAddr())
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			server.Serve(ctx, c, h)
+		}()
+	}
+	for _, ln := range tcpLns {
+		fmt.Printf("escutando (TCP) em %s\n", ln.Addr())
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			server.ServeTCP(ctx, ln, h)
 		}()
 	}
 	wg.Wait()

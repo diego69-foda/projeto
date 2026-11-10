@@ -164,7 +164,7 @@ func TestCheckInbound(t *testing.T) {
 	t.Run("resposta íntegra", func(t *testing.T) {
 		for _, adv := range []string{"", "198.51.100.7"} {
 			resp, rx := respond(t, inv, adv)
-			if got := CheckInbound(resp, rx); len(got) != 0 {
+			if got := CheckInbound(resp, rx, adv); len(got) != 0 {
 				t.Errorf("adv=%q: findings inesperados: %v", adv, got)
 			}
 		}
@@ -172,7 +172,7 @@ func TestCheckInbound(t *testing.T) {
 	t.Run("Via reescrito na volta", func(t *testing.T) {
 		resp, rx := respond(t, inv, "")
 		setHeader(resp, "Via", replace("192.168.1.10", "10.9.9.9"))
-		got := CheckInbound(resp, rx)
+		got := CheckInbound(resp, rx, "")
 		if k := kinds(got); k[ViaSentByChanged] != 1 || len(k) != 1 || got[0].Direction != Inbound {
 			t.Errorf("got %v", got)
 		}
@@ -181,15 +181,27 @@ func TestCheckInbound(t *testing.T) {
 		resp, rx := respond(t, inv, "198.51.100.7")
 		resp.Body = strings.ReplaceAll(resp.Body, "198.51.100.7", "10.0.0.1")
 		setHeader(resp, "Content-Length", func(string) string { return strconv.Itoa(len(resp.Body)) })
-		k := kinds(CheckInbound(resp, rx))
+		k := kinds(CheckInbound(resp, rx, "198.51.100.7"))
 		if k[SDPConnAddrChanged] != 1 || k[SDPOriginAddrChanged] != 0 {
 			t.Errorf("kinds = %v", k)
+		}
+	})
+	t.Run("Contact e SDP reescritos juntos para o mesmo endereço errado", func(t *testing.T) {
+		// Coerentes entre si (Contact == SDP c=), mas nenhum dos dois é o
+		// servidor real: a checagem de coerência interna, sozinha, não pega isso.
+		resp, rx := respond(t, inv, "198.51.100.7")
+		setHeader(resp, "Contact", replace("198.51.100.7", "10.0.0.1"))
+		resp.Body = strings.ReplaceAll(resp.Body, "198.51.100.7", "10.0.0.1")
+		setHeader(resp, "Content-Length", func(string) string { return strconv.Itoa(len(resp.Body)) })
+		k := kinds(CheckInbound(resp, rx, "198.51.100.7"))
+		if k[ContactChanged] != 1 || k[SDPConnAddrChanged] != 1 {
+			t.Errorf("kinds = %v, esperava ContactChanged e SDPConnAddrChanged (reescrita consistente não deveria passar batido)", k)
 		}
 	})
 	t.Run("Content-Length incoerente", func(t *testing.T) {
 		resp, rx := respond(t, inv, "198.51.100.7")
 		setHeader(resp, "Content-Length", func(string) string { return "3" })
-		if k := kinds(CheckInbound(resp, rx)); k[BodyLengthChanged] != 1 {
+		if k := kinds(CheckInbound(resp, rx, "198.51.100.7")); k[BodyLengthChanged] != 1 {
 			t.Errorf("kinds = %v", k)
 		}
 	})
@@ -245,7 +257,7 @@ func TestVerdictMatrix(t *testing.T) {
 		{"SIP sem resposta, controle ok", port(5060, lostT(), lostT()), port(15060, okT(), okT()), Suspect, 2},
 		{"ambos sem resposta", port(5060, lostT(), lostT()), port(15060, lostT(), lostT()), Inconclusive, 2},
 		{"perda só na SIP", port(5060, okT(), lostT()), port(15060, okT(), okT()), Suspect, 2},
-		{"perda nas duas", port(5060, okT(), lostT()), port(15060, okT(), lostT()), Clean, 0},
+		{"perda nas duas", port(5060, okT(), lostT()), port(15060, okT(), lostT()), Suspect, 2},
 		{"controle sem resposta, SIP limpa", port(5060, okT(), okT()), port(15060, lostT(), lostT()), Clean, 0},
 	}
 	for _, c := range cases {

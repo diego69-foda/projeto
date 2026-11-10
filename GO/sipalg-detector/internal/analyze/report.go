@@ -99,10 +99,21 @@ type Report struct {
 	Target       string     `json:"target"`
 	SIP          PortResult `json:"sip"`
 	Control      PortResult `json:"control"`
+	TCP          TCPCheck   `json:"tcp"`
 	Verdict      Verdict    `json:"verdict"`
 	Reason       string     `json:"reason"`
 	Inconsistent bool       `json:"inconsistent"`
 	ExitCode     int        `json:"exit_code"`
+}
+
+// TCPCheck é o resultado do teste cruzado por TCP na mesma porta SIP: sinal
+// adicional, nunca decide o veredito por si só (muitos servidores não
+// aceitam SIP por TCP e isso não quer dizer nada sobre ALG). Tested=false
+// com Error preenchido significa "não deu pra testar", não "limpo".
+type TCPCheck struct {
+	Tested bool       `json:"tested"`
+	Error  string     `json:"error,omitempty"`
+	Port   PortResult `json:"port"`
 }
 
 // BuildReport aplica as regras de veredito (sem score numérico).
@@ -111,6 +122,25 @@ func BuildReport(target string, sip, ctl PortResult) Report {
 	r.Verdict, r.Reason = judge(sip, ctl)
 	r.ExitCode = r.Verdict.ExitCode()
 	return r
+}
+
+// AttachTCP anexa o resultado do teste cruzado por TCP ao relatório. TCP
+// nunca muda Verdict/ExitCode (não há garantia de que o servidor alvo aceite
+// SIP por TCP) — só enriquece o motivo quando dá um sinal adicional útil.
+func AttachTCP(r *Report, tcp TCPCheck) {
+	r.TCP = tcp
+	if !tcp.Tested {
+		return
+	}
+	sipStrong, tcpStrong := r.SIP.hasStrong(), tcp.Port.hasStrong()
+	switch {
+	case sipStrong && !tcpStrong:
+		r.Reason += "; TCP na mesma porta chegou intacto, reforça SIP ALG (comum roteador só agir no UDP)"
+	case sipStrong && tcpStrong:
+		r.Reason += "; TCP na mesma porta também veio alterado: inspeção mais agressiva, não só UDP"
+	case !sipStrong && tcpStrong:
+		r.Reason += "; atenção: TCP veio alterado mesmo com UDP limpo (incomum, vale investigar)"
+	}
 }
 
 func judge(sip, ctl PortResult) (Verdict, string) {
@@ -134,6 +164,8 @@ func judge(sip, ctl PortResult) (Verdict, string) {
 		return Suspect, "pacotes SIP alterados sem reescrita de endereço (cabeçalhos/corpo)"
 	case sipLost > 0 && ctlLost == 0 && ctlOK > 0:
 		return Suspect, fmt.Sprintf("%d teste(s) sem resposta apenas na porta %d; o controle respondeu tudo", sipLost, sip.Port)
+	case sipLost > 0 && ctlLost > 0:
+		return Suspect, fmt.Sprintf("perda de pacotes nas duas portas (SIP: %d ok / %d perdido(s); controle: %d ok / %d perdido(s)): resultado parcial, não dá para confirmar rede limpa", sipOK, sipLost, ctlOK, ctlLost)
 	}
 	return Clean, "pacotes SIP chegaram intactos nas duas portas"
 }
@@ -161,7 +193,7 @@ func orDash(s string) string {
 
 func firstDiff(a, b []byte) int {
 	n := min(len(a), len(b))
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if a[i] != b[i] {
 			return i
 		}
@@ -190,48 +222,14 @@ func (r Report) WriteHuman(w interface{ Write([]byte) (int, error) }, verbose bo
 	line := strings.Repeat("=", 61)
 	p("%s\n  SIP ALG DETECTOR - alvo: %s\n%s\n", line, r.Target, line)
 	for _, pr := range []PortResult{r.SIP, r.Control} {
-		p("\nPorta %s: %d  (socket local %s)\n", pr.Name, pr.Port, pr.Local)
-		for _, t := range pr.Tests {
-			switch {
-			case !t.Responded:
-				msg := "sem resposta"
-				if t.Error != "" {
-					msg += " (" + t.Error + ")"
-				}
-				p("  [?] %-12s %s após %d tentativa(s)\n", t.Name, msg, t.Attempts)
-			case len(t.Findings) == 0:
-				p("  [OK] %-11s chegou intacto\n", t.Name)
-			default:
-				p("  [!] %-12s alterado:\n", t.Name)
-				for _, f := range t.Findings {
-					tag := "fraco"
-					if f.Strong {
-						tag = "FORTE"
-					}
-					p("        - [%s/%s] %s\n", f.Direction, tag, f)
-				}
-			}
-			if t.Error != "" && t.Responded {
-				p("        ! %s\n", t.Error)
-			}
-			if verbose && t.RxRaw != nil && !t.Identical {
-				i := firstDiff(t.SentRaw, t.RxRaw)
-				p("      primeira diferença no byte %d\n", i)
-				p("      enviado:  %s\n", HexDump(t.SentRaw[min(i, len(t.SentRaw)):], 32))
-				p("      recebido: %s\n", HexDump(t.RxRaw[min(i, len(t.RxRaw)):], 32))
-			}
-		}
-		if pr.NAT != nil {
-			if pr.NAT.Translated {
-				port := "porta remapeada"
-				if pr.NAT.PortPreserved {
-					port = "porta preservada"
-				}
-				p("  NAT presente: local %s -> visto pelo servidor como %s (%s). NAT sozinho não é ALG.\n", pr.NAT.Local, pr.NAT.Seen, port)
-			} else {
-				p("  Sem NAT no caminho (servidor viu %s).\n", pr.NAT.Seen)
-			}
-		}
+		writePortResult(p, pr, verbose)
+	}
+	switch {
+	case r.TCP.Tested:
+		p("\nTCP (mesma porta SIP, %d): %s\n", r.TCP.Port.Port, r.TCP.Port.Local)
+		writePortTests(p, r.TCP.Port, verbose)
+	case r.TCP.Error != "":
+		p("\nTCP (mesma porta SIP): não testado (%s)\n", r.TCP.Error)
 	}
 	if r.Inconsistent {
 		p("\n[!] Comportamento inconsistente na porta SIP: parte dos pacotes foi alterada e parte não (ex.: pinhole expirando).\n")
@@ -241,6 +239,55 @@ func (r Report) WriteHuman(w interface{ Write([]byte) (int, error) }, verbose bo
 		p("\nRecomendações:\n  1. Desative o SIP ALG no roteador (interface web/admin)\n  2. Use uma porta SIP alternativa (ex: 5062, 5070)\n  3. Configure STUN/TURN no cliente SIP\n")
 	}
 	p("%s\n", line)
+}
+
+func writePortResult(p func(string, ...any), pr PortResult, verbose bool) {
+	p("\nPorta %s: %d  (socket local %s)\n", pr.Name, pr.Port, pr.Local)
+	writePortTests(p, pr, verbose)
+	if pr.NAT != nil {
+		if pr.NAT.Translated {
+			port := "porta remapeada"
+			if pr.NAT.PortPreserved {
+				port = "porta preservada"
+			}
+			p("  NAT presente: local %s -> visto pelo servidor como %s (%s). NAT sozinho não é ALG.\n", pr.NAT.Local, pr.NAT.Seen, port)
+		} else {
+			p("  Sem NAT no caminho (servidor viu %s).\n", pr.NAT.Seen)
+		}
+	}
+}
+
+func writePortTests(p func(string, ...any), pr PortResult, verbose bool) {
+	for _, t := range pr.Tests {
+		switch {
+		case !t.Responded:
+			msg := "sem resposta"
+			if t.Error != "" {
+				msg += " (" + t.Error + ")"
+			}
+			p("  [?] %-12s %s após %d tentativa(s)\n", t.Name, msg, t.Attempts)
+		case len(t.Findings) == 0:
+			p("  [OK] %-11s chegou intacto\n", t.Name)
+		default:
+			p("  [!] %-12s alterado:\n", t.Name)
+			for _, f := range t.Findings {
+				tag := "fraco"
+				if f.Strong {
+					tag = "FORTE"
+				}
+				p("        - [%s/%s] %s\n", f.Direction, tag, f)
+			}
+		}
+		if t.Error != "" && t.Responded {
+			p("        ! %s\n", t.Error)
+		}
+		if verbose && t.RxRaw != nil && !t.Identical {
+			i := firstDiff(t.SentRaw, t.RxRaw)
+			p("      primeira diferença no byte %d\n", i)
+			p("      enviado:  %s\n", HexDump(t.SentRaw[min(i, len(t.SentRaw)):], 32))
+			p("      recebido: %s\n", HexDump(t.RxRaw[min(i, len(t.RxRaw)):], 32))
+		}
+	}
 }
 
 func verdictTag(v Verdict) string {
